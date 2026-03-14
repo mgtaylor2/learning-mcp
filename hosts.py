@@ -1,17 +1,84 @@
 import asyncio
 import json
 from typing import Optional
+import os
 import re
 
 import httpx
+from dotenv import load_dotenv
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
+
+load_dotenv()
 
 # 🔧 Change this to whatever model you have pulled in Ollama
 OLLAMA_MODEL = "gpt-oss:20b"          # e.g. "llama3", "llama3.1", "qwen2.5", etc.
 OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
 
 MCP_SERVER_URL = "http://127.0.0.1:8000/mcp"  # Your FastMCP server
+
+WEATHER_TOOL_NAME = os.getenv("WEATHER_TOOL_NAME", "get_weather_outlook")
+DEFAULT_WEATHER_MODELS = [
+    model.strip().lower()
+    for model in os.getenv("WEATHER_DEFAULT_MODELS", "nbm,gfs,hrrr").split(",")
+    if model.strip()
+] or ["nbm"]
+DEFAULT_LAT = float(os.getenv("WEATHER_DEFAULT_LAT", "35.2271"))
+DEFAULT_LON = float(os.getenv("WEATHER_DEFAULT_LON", "-80.8431"))
+DEFAULT_LOCATION_LABEL = os.getenv("WEATHER_DEFAULT_LABEL", "Charlotte, NC")
+WEATHER_KEYWORDS = [
+    "weather",
+    "forecast",
+    "rain",
+    "snow",
+    "umbrella",
+    "temperature",
+    "wind",
+    "hrrr",
+    "gfs",
+    "nbm",
+]
+
+
+def summarize_weather_payload(payload: dict) -> str:
+    location_label = payload.get("location_label", f"{payload.get('latitude')},{payload.get('longitude')}")
+    generated_at = payload.get("generated_at", "")
+    lines = [
+        f"Weather outlook for {location_label} (generated {generated_at})."
+    ]
+
+    reports = payload.get("reports") or []
+    if not reports:
+        return "\n".join(lines + ["No model data returned."])
+
+    for report in reports:
+        model = (report.get("model") or "unknown").upper()
+        status = report.get("status", "ok")
+
+        if status != "ok":
+            lines.append(f"- {model}: {report.get('message', 'no data available')}")
+            continue
+
+        periods = report.get("periods") or []
+        if periods:
+            lines.append(f"- {model}: {report.get('source', 'provider')}")
+            for period in periods[:2]:
+                temp = period.get("temperature")
+                unit = period.get("temperatureUnit", "")
+                short = period.get("shortForecast", "")
+                precip = period.get("probabilityOfPrecipitation")
+                precip_txt = f", precip {precip:.0f}%" if isinstance(precip, (int, float)) and precip is not None else ""
+                lines.append(
+                    f"    {period.get('name')}: {temp}{unit} / {short}{precip_txt} (wind {period.get('windSpeed')} {period.get('windDirection')})"
+                )
+        else:
+            lines.append(f"- {model}: No period data returned.")
+
+        notes = report.get("notes")
+        if notes:
+            lines.append(f"    note: {notes}")
+
+    return "\n".join(lines)
 
 
 class MCPHost:
@@ -87,10 +154,21 @@ class MCPHost:
             url_str = url_str.rstrip(".,);]")
             return {"tool": "check_url", "args": {"url": url_str}}
 
+        if any(keyword in lowered for keyword in WEATHER_KEYWORDS):
+            return {
+                "tool": WEATHER_TOOL_NAME,
+                "args": {
+                    "latitude": DEFAULT_LAT,
+                    "longitude": DEFAULT_LON,
+                    "models": DEFAULT_WEATHER_MODELS,
+                    "include_hourly": False,
+                },
+            }
+
         system_prompt = """
 You are an AI assistant that can optionally call tools.
 
-You have access to TWO tools:
+You have access to THREE tools:
 
 1) add(a: int, b: int) -> int
    - Use this when the user asks you to add two integers.
@@ -98,6 +176,10 @@ You have access to TWO tools:
 2) check_url(url: str) -> dict
    - Use this when the user asks you to check, evaluate, or assess a URL or link
      for safety, suspiciousness, or whether it may be malicious or phishing.
+
+3) get_weather_outlook(latitude: float, longitude: float, models: Optional[list], include_hourly: bool)
+   - Use this when the user asks for a weather forecast, mentions rain/snow/temperature,
+     or requests model comparisons (NBM, GFS, HRRR, etc.).
 
 Your job:
 - Read the user's request.
@@ -121,6 +203,9 @@ Assistant: {"tool": "check_url", "args": {"url": "apple.com"}}
 
 User: "is https://google.com a safe link?"
 Assistant: {"tool": "check_url", "args": {"url": "https://google.com"}}
+
+User: "what's the weather tomorrow morning in Charlotte?"
+Assistant: {"tool": "get_weather_outlook", "args": {"latitude": 35.2271, "longitude": -80.8431, "models": ["nbm","gfs","hrrr"], "include_hourly": false}}
 
 User: "who are you?"
 Assistant: {"tool": null, "answer": "I am an AI assistant that can also use tools when needed."}
@@ -210,6 +295,19 @@ Rules:
                 )
 
                 return "\n".join(summary_lines)
+
+            if tool_name == WEATHER_TOOL_NAME:
+                if result.content:
+                    raw = getattr(result.content[0], "text", "{}")
+                else:
+                    raw = "{}"
+
+                try:
+                    data = json.loads(raw)
+                except json.JSONDecodeError:
+                    return f"Raw weather output (could not parse JSON): {raw!r}"
+
+                return summarize_weather_payload(data)
 
             # Default behavior for other tools (like add)
             return f"Tool `{tool_name}` returned: {result.content!r}"
